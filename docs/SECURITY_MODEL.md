@@ -19,6 +19,15 @@ Hook input, paths, patch text, Git configuration, repository content, issue
 text, pull request code, dependencies, downloaded tools, and release files are
 untrusted.
 
+Every Git subprocess drops the `GIT_` variables it inherits, like `GIT_DIR`
+or `GIT_INDEX_FILE`, so the operation that runs a hook cannot point
+git-byline at another repository or index. Only `GIT_CONFIG_NOSYSTEM`,
+`GIT_CONFIG_SYSTEM`, and `GIT_CONFIG_GLOBAL` stay. Git reads the system, global, and repository
+configuration the same way the user's own Git does, so ignore rules from
+`core.excludesFile`, line endings, and long paths match. Git for Windows
+keeps these settings in its system file. A snapshot never includes a path
+that the user's Git ignores.
+
 The production binary opens no background network connections. Production
 code imports no network packages; the only network access is the curl
 subprocess that `update` and `version --check` run through `internal/runner`
@@ -63,9 +72,11 @@ and is rejected there. Paths outside every worktree of the repository stay
 rejected. Shell events keep using the dirty paths of the hook's own worktree.
 
 The managed `reference-transaction` hook has the opposite failure contract.
-It exits immediately when `GIT_BYLINE_NESTED` is set, ignores refs outside
-`HEAD`, `refs/heads/*`, `refs/stash`, and `MERGE_AUTOSTASH`, and always exits
-zero. This hook runs on the critical path of commands such as `git status`,
+It exits immediately when `GIT_BYLINE_NESTED` is set, starts the binary only
+for the `committed` phase, ignores refs outside `HEAD`, `refs/heads/*`,
+`refs/stash`, and `MERGE_AUTOSTASH`, and always exits zero. The phase check
+is a shell `case`, not an early exit, so user hook code below the managed
+block still runs for every phase. This hook runs on the critical path of commands such as `git status`,
 reset, stash, pull, and branch switching. The wrapper keeps the never-nonzero
 contract; the binary parses and filters transaction lines before repository
 discovery. A provenance failure must not break repository operations.

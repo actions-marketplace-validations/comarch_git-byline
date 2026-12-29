@@ -402,35 +402,115 @@ func validateSession(name string, session model.NoteSession) error {
 // It returns the whole note that carries the file, so callers can reuse its
 // session metrics.
 func FindFile(repo *gitcmd.Repo, start, path, blob string) (model.Note, bool, []string, error) {
+	return NewFinder(repo).Find(start, path, blob)
+}
+
+// maxDecodedNoteBytes bounds the raw size of the notes one Finder keeps
+// decoded. A single note may be 16 MiB, so a count limit alone does not
+// bound memory.
+const maxDecodedNoteBytes = 64 << 20
+
+// Finder looks up file attribution for many paths in one run. It lists the
+// noted commits once and keeps decoded notes up to a byte budget, so a walk
+// over a long history without notes starts no Git process per commit. Notes
+// past the budget are read and decoded again on each lookup.
+type Finder struct {
+	repo        *gitcmd.Repo
+	noted       map[string]string
+	histories   map[string][]string
+	decoded     map[string]decodedNote
+	cacheBudget int
+}
+
+type decodedNote struct {
+	note model.Note
+	err  error
+}
+
+// NewFinder returns a Finder for repo. Notes written after the first lookup
+// are not seen, so one Finder must not outlive the run that created it.
+func NewFinder(repo *gitcmd.Repo) *Finder {
+	return &Finder{
+		repo:        repo,
+		histories:   map[string][]string{},
+		decoded:     map[string]decodedNote{},
+		cacheBudget: maxDecodedNoteBytes,
+	}
+}
+
+// Find works like FindFile and shares the history, note list, and decoded
+// notes with earlier lookups of the same Finder.
+func (finder *Finder) Find(start, path, blob string) (model.Note, bool, []string, error) {
 	if start == "" {
 		return model.Note{}, false, nil, nil
 	}
-	history, err := repo.FirstParentHistory(start)
+	history, err := finder.load(start)
 	if err != nil {
 		return model.Note{}, false, nil, err
 	}
 	var warnings []string
 	for _, commit := range history {
-		data, ok, err := repo.ReadNote(commit)
-		if err != nil {
-			return model.Note{}, false, warnings, err
-		}
+		noteBlob, ok := finder.noted[commit]
 		if !ok {
 			continue
 		}
-		note, err := Decode(data)
+		decoded, err := finder.note(commit, noteBlob)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("ignored attribution note on %s: %v", commit, err))
+			return model.Note{}, false, warnings, err
+		}
+		if decoded.err != nil {
+			warnings = append(warnings, fmt.Sprintf("ignored attribution note on %s: %v", commit, decoded.err))
 			continue
 		}
-		file, ok := note.Files[path]
+		file, ok := decoded.note.Files[path]
 		if !ok {
 			continue
 		}
 		if file.Blob != blob {
 			return model.Note{}, false, append(warnings, fmt.Sprintf("attribution blob mismatch for %s", path)), nil
 		}
-		return note, true, warnings, nil
+		return decoded.note, true, warnings, nil
 	}
 	return model.Note{}, false, warnings, nil
+}
+
+// load returns the first-parent history of start and lists the noted
+// commits on first use.
+func (finder *Finder) load(start string) ([]string, error) {
+	history, ok := finder.histories[start]
+	if !ok {
+		var err error
+		history, err = finder.repo.FirstParentHistory(start)
+		if err != nil {
+			return nil, err
+		}
+		finder.histories[start] = history
+	}
+	if finder.noted == nil {
+		noted, err := finder.repo.ListNotes()
+		if err != nil {
+			return nil, err
+		}
+		finder.noted = noted
+	}
+	return history, nil
+}
+
+// note returns the decoded note of commit and keeps it while the cache
+// budget lasts. A note that does not decode is returned with its error.
+func (finder *Finder) note(commit, noteBlob string) (decodedNote, error) {
+	if decoded, ok := finder.decoded[commit]; ok {
+		return decoded, nil
+	}
+	data, err := finder.repo.ReadNoteBlob(noteBlob)
+	if err != nil {
+		return decodedNote{}, err
+	}
+	var decoded decodedNote
+	decoded.note, decoded.err = Decode(data)
+	if len(data) <= finder.cacheBudget {
+		finder.cacheBudget -= len(data)
+		finder.decoded[commit] = decoded
+	}
+	return decoded, nil
 }

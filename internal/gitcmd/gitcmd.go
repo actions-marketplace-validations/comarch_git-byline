@@ -31,6 +31,12 @@ const (
 	maxNoteBytes   = 16 << 20
 	bylineNotesRef = "refs/notes/byline"
 	globalConfig   = "--global"
+	revParse       = "rev-parse"
+	catFile        = "cat-file"
+	absolutePaths  = "--path-format=absolute"
+	verify         = "--verify"
+	discoverOp     = "discover worktree"
+	readNoteOp     = "read attribution note"
 )
 
 // ErrOutputLimit reports Git output larger than the supported file bound.
@@ -47,6 +53,9 @@ type Repo struct {
 	GitDir    string
 	CommonDir string
 	gitBin    string
+	batch     *batchScope
+	trees     map[string]map[string]treeEntry
+	idLength  int
 }
 
 // Change describes one path changed by a commit.
@@ -68,7 +77,7 @@ type CommandError struct {
 func IsNotRepository(err error) bool {
 	var commandErr *CommandError
 	return errors.As(err, &commandErr) &&
-		commandErr.Operation == "discover worktree" &&
+		commandErr.Operation == discoverOp &&
 		commandErr.ExitCode == 128 &&
 		strings.Contains(strings.ToLower(commandErr.Stderr), "not a git repository")
 }
@@ -95,15 +104,7 @@ func Discover(dir string) (*Repo, error) {
 		return nil, fmt.Errorf("resolve working directory: %w", err)
 	}
 	temp := &Repo{Root: absolute, gitBin: gitBin}
-	root, err := temp.text("discover worktree", nil, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, err
-	}
-	gitDir, err := temp.text("discover git directory", nil, "rev-parse", "--path-format=absolute", "--git-dir")
-	if err != nil {
-		return nil, err
-	}
-	commonDir, err := temp.text("discover common git directory", nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	root, gitDir, commonDir, err := temp.discoverDirectories()
 	if err != nil {
 		return nil, err
 	}
@@ -115,9 +116,38 @@ func Discover(dir string) (*Repo, error) {
 	}, nil
 }
 
+// discoverDirectories reads the worktree, Git, and common directories with
+// one rev-parse, because every hook run starts with discovery. A path with a
+// line break makes the combined output ambiguous, so any output that is not
+// exactly three lines falls back to one rev-parse per directory.
+func (repo *Repo) discoverDirectories() (string, string, string, error) {
+	out, err := repo.run(discoverOp, nil,
+		revParse, "--show-toplevel", absolutePaths, "--git-dir", "--git-common-dir")
+	if err != nil {
+		return "", "", "", err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) == 3 && lines[0] != "" && lines[1] != "" && lines[2] != "" {
+		return lines[0], lines[1], lines[2], nil
+	}
+	root, err := repo.text(discoverOp, nil, revParse, "--show-toplevel")
+	if err != nil {
+		return "", "", "", err
+	}
+	gitDir, err := repo.text("discover git directory", nil, revParse, absolutePaths, "--git-dir")
+	if err != nil {
+		return "", "", "", err
+	}
+	commonDir, err := repo.text("discover common git directory", nil, revParse, absolutePaths, "--git-common-dir")
+	if err != nil {
+		return "", "", "", err
+	}
+	return root, gitDir, commonDir, nil
+}
+
 // Head returns HEAD or an empty value for an unborn repository.
 func (repo *Repo) Head() (string, error) {
-	out, err := repo.run("read HEAD", nil, "rev-parse", "--verify", "HEAD")
+	out, err := repo.run("read HEAD", nil, revParse, verify, "HEAD")
 	if err != nil {
 		var commandErr *CommandError
 		if errors.As(err, &commandErr) && commandErr.ExitCode == 128 {
@@ -133,24 +163,29 @@ func (repo *Repo) Head() (string, error) {
 }
 
 // ObjectIDLength returns the repository storage object ID length.
+// The format of a repository never changes, so the answer is cached.
 func (repo *Repo) ObjectIDLength() (int, error) {
-	out, err := repo.run("read object format", nil, "rev-parse", "--show-object-format=storage")
+	if repo.idLength != 0 {
+		return repo.idLength, nil
+	}
+	out, err := repo.run("read object format", nil, revParse, "--show-object-format=storage")
 	if err != nil {
 		return 0, err
 	}
 	switch strings.TrimSpace(string(out)) {
 	case "sha1":
-		return 40, nil
+		repo.idLength = 40
 	case "sha256":
-		return 64, nil
+		repo.idLength = 64
 	default:
 		return 0, errors.New("git returned an unsupported object format")
 	}
+	return repo.idLength, nil
 }
 
 // PreviousHead returns the previous HEAD value from the current reflog entry.
 func (repo *Repo) PreviousHead() (string, bool, error) {
-	out, err := repo.run("read previous HEAD", nil, "rev-parse", "--verify", "HEAD@{1}")
+	out, err := repo.run("read previous HEAD", nil, revParse, verify, "HEAD@{1}")
 	if err != nil {
 		var commandErr *CommandError
 		if errors.As(err, &commandErr) && commandErr.ExitCode == 128 {
@@ -651,7 +686,7 @@ func (scanner *BranchScanner) commitExistsQuiet(commit string) (bool, error) {
 		return false, err
 	}
 	_, err := scanner.repo.run("check commit exists", nil,
-		"rev-parse", "--verify", "--quiet", commit+"^{commit}")
+		revParse, verify, "--quiet", commit+"^{commit}")
 	if err == nil {
 		return true, nil
 	}
@@ -728,6 +763,9 @@ func (repo *Repo) BlobID(revision, path string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	if entry, ok := repo.trees[revision][path]; ok {
+		return entry.blob, entry.exists, nil
+	}
 	out, err := repo.run("read tree entry", nil, "ls-tree", "-z", revision, "--", path)
 	if err != nil {
 		return "", false, err
@@ -752,7 +790,10 @@ func (repo *Repo) ReadBlob(oid string) ([]byte, error) {
 	if !model.ValidObjectID(oid) {
 		return nil, errors.New("invalid blob object ID")
 	}
-	out, err := repo.run("read blob", nil, "cat-file", "blob", oid)
+	if data, batched, err := repo.readBatched("read blob", oid, maxOutputBytes); batched {
+		return data, err
+	}
+	out, err := repo.run("read blob", nil, catFile, "blob", oid)
 	if err != nil {
 		return nil, err
 	}
@@ -764,7 +805,7 @@ func (repo *Repo) BlobSize(oid string) (int64, error) {
 	if !model.ValidObjectID(oid) {
 		return 0, errors.New("invalid blob object ID")
 	}
-	out, err := repo.run("read blob size", nil, "cat-file", "-s", oid)
+	out, err := repo.run("read blob size", nil, catFile, "-s", oid)
 	if err != nil {
 		return 0, err
 	}
@@ -988,8 +1029,44 @@ func (repo *Repo) SnapshotWorktreeWithLimit(path string, maxBytes int64) (model.
 	return model.Snapshot{Path: normalized, Exists: true, Blob: oid}, int64(len(content)), nil
 }
 
+// SnapshotWorktreeStored works like SnapshotWorktreeWithLimit but does not
+// write content whose blob ID is already in stored. Shell checkpoints see the
+// same dirty files on every agent command, and each write is a Git process.
+func (repo *Repo) SnapshotWorktreeStored(
+	path string,
+	maxBytes int64,
+	stored map[string]bool,
+) (model.Snapshot, int64, error) {
+	if maxBytes <= 0 {
+		return model.Snapshot{}, 0, ErrSnapshotBudget
+	}
+	content, exists, normalized, err := repo.worktreeFile(path, maxBytes)
+	if err != nil {
+		if errors.Is(err, errWorktreeFileLimit) {
+			return model.Snapshot{}, 0, ErrSnapshotBudget
+		}
+		return model.Snapshot{}, 0, err
+	}
+	if !exists {
+		return model.Snapshot{Path: normalized, Exists: false}, 0, nil
+	}
+	oid, err := repo.HashContent(content)
+	if err != nil || !stored[oid] {
+		oid, err = repo.HashBytes(content)
+		if err != nil {
+			return model.Snapshot{}, 0, err
+		}
+	}
+	return model.Snapshot{Path: normalized, Exists: true, Blob: oid}, int64(len(content)), nil
+}
+
 // Ignored reports whether path is ignored by Git.
 func (repo *Repo) Ignored(path string) (bool, error) {
+	if repo.batch != nil {
+		if ignored, ok := repo.batch.ignored[path]; ok {
+			return ignored, nil
+		}
+	}
 	out, err := repo.run("check ignored path", nil, "check-ignore", "-q", "--", path)
 	if err == nil {
 		return true, nil
@@ -1042,7 +1119,7 @@ func (repo *Repo) ReadNoteRef(ref, commit string) ([]byte, bool, error) {
 		return nil, false, errors.New("invalid commit object ID")
 	}
 	out, err := repo.runLimited(
-		"read attribution note",
+		readNoteOp,
 		maxNoteBytes,
 		nil,
 		"notes",
@@ -1058,6 +1135,18 @@ func (repo *Repo) ReadNoteRef(ref, commit string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	return nil, false, err
+}
+
+// ReadNoteBlob reads a note blob that ListNotes returned, with the same
+// size limit as ReadNote.
+func (repo *Repo) ReadNoteBlob(oid string) ([]byte, error) {
+	if !model.ValidObjectID(oid) {
+		return nil, errors.New("invalid note blob object ID")
+	}
+	if data, batched, err := repo.readBatched(readNoteOp, oid, maxNoteBytes); batched {
+		return data, err
+	}
+	return repo.runLimited(readNoteOp, maxNoteBytes, nil, catFile, "blob", oid)
 }
 
 // ReadNote reads a note for commit from the attribution ref.
@@ -1166,7 +1255,7 @@ func (repo *Repo) RefValue(ref string) (string, bool, error) {
 	if err := validateRefName(ref); err != nil {
 		return "", false, err
 	}
-	out, err := repo.run("read ref", nil, "rev-parse", "--verify", ref)
+	out, err := repo.run("read ref", nil, revParse, verify, ref)
 	if err != nil {
 		var commandErr *CommandError
 		if errors.As(err, &commandErr) && commandErr.ExitCode == 128 {
@@ -1518,8 +1607,8 @@ func (repo *Repo) GitPath(name string) (string, error) {
 	out, err := repo.run(
 		"resolve Git path",
 		nil,
-		"rev-parse",
-		"--path-format=absolute",
+		revParse,
+		absolutePaths,
 		"--git-path",
 		name,
 	)
@@ -1590,7 +1679,6 @@ func (repo *Repo) runOutput(
 	command := exec.CommandContext(ctx, repo.gitBin, args...)
 	command.Dir = repo.Root
 	command.Env = append(gitEnvironment(),
-		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_BYLINE_NESTED=1",
 		"LC_ALL=C",
@@ -1638,12 +1726,25 @@ func (repo *Repo) streamRecords(operation string, delimiter byte, handle func(st
 	return records.finish()
 }
 
+// gitEnvironment drops the GIT_ variables a hook inherits, like GIT_DIR or
+// GIT_INDEX_FILE, because they describe the operation that runs the hook.
+// The variables that choose the system and global configuration stay, so
+// git-byline reads the same ignore rules, line ending, and long path
+// settings as the Git of the user. Git for Windows keeps those settings in
+// the system file.
+var configFileVariables = map[string]bool{
+	"GIT_CONFIG_NOSYSTEM": true,
+	"GIT_CONFIG_SYSTEM":   true,
+	"GIT_CONFIG_GLOBAL":   true,
+}
+
 func gitEnvironment() []string {
 	source := os.Environ()
 	result := make([]string, 0, len(source))
 	for _, value := range source {
 		name, _, _ := strings.Cut(value, "=")
-		if strings.HasPrefix(strings.ToUpper(name), "GIT_") {
+		upper := strings.ToUpper(name)
+		if strings.HasPrefix(upper, "GIT_") && !configFileVariables[upper] {
 			continue
 		}
 		result = append(result, value)

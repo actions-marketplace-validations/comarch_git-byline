@@ -646,6 +646,65 @@ func TestDiscoverIgnoresGitEnvironment(t *testing.T) {
 	}
 }
 
+func TestSystemConfigIgnoreRulesApply(t *testing.T) {
+	root := initRepository(t)
+	writeFile(t, root, "kept.txt", "kept\n")
+	writeFile(t, root, "build.out", "generated\n")
+	excludes := filepath.Join(t.TempDir(), "excludes")
+	if err := os.WriteFile(excludes, []byte("*.out\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	system := filepath.Join(t.TempDir(), "gitconfig")
+	config := "[core]\n\texcludesFile = " + filepath.ToSlash(excludes) + "\n"
+	if err := os.WriteFile(system, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_SYSTEM", system)
+	// The global file of the developer must not add or hide ignore rules.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "unrelated"))
+	repo, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ignored, err := repo.Ignored("build.out"); err != nil || !ignored {
+		t.Fatalf("Ignored(build.out) with system excludes = %t, %v", ignored, err)
+	}
+	if paths, err := repo.DirtyPaths(); err != nil || strings.Join(paths, ",") != "kept.txt" {
+		t.Fatalf("DirtyPaths() with system excludes = %v, %v", paths, err)
+	}
+	// A user who turns the system file off gets the same answer from
+	// git-byline as from their own Git.
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	if ignored, err := repo.Ignored("build.out"); err != nil || ignored {
+		t.Fatalf("Ignored(build.out) without system config = %t, %v", ignored, err)
+	}
+}
+
+func TestGlobalConfigFileIgnoreRulesApply(t *testing.T) {
+	root := initRepository(t)
+	writeFile(t, root, "build.out", "generated\n")
+	excludes := filepath.Join(t.TempDir(), "excludes")
+	if err := os.WriteFile(excludes, []byte("*.out\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	config := "[core]\n\texcludesFile = " + filepath.ToSlash(excludes) + "\n"
+	if err := os.WriteFile(global, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A user can move the global file away from HOME, and git-byline must
+	// follow it like the user's Git does.
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	repo, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ignored, err := repo.Ignored("build.out"); err != nil || !ignored {
+		t.Fatalf("Ignored(build.out) with relocated global excludes = %t, %v", ignored, err)
+	}
+}
+
 func TestDiscoverAndConfigErrors(t *testing.T) {
 	t.Parallel()
 	if _, err := Discover(t.TempDir()); err == nil {
@@ -1444,5 +1503,28 @@ func assertHeadReflogAction(t *testing.T, repo *Repo, wantAction string, wantFas
 	}
 	if !strings.HasPrefix(action, wantAction) {
 		t.Fatalf("HeadReflogAction() = %q, want prefix %q", action, wantAction)
+	}
+}
+
+func TestDiscoverPathWithLineBreak(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows paths cannot contain a line break")
+	}
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "line\nbreak")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "init", "-b", "main")
+	repo, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.Root != root || repo.GitDir != filepath.Join(root, ".git") || repo.CommonDir != repo.GitDir {
+		t.Fatalf("Discover() = %+v", repo)
 	}
 }

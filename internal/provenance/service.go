@@ -168,6 +168,19 @@ func Capture(repo *gitcmd.Repo, event preset.Event, now time.Time) (CaptureResul
 			return CaptureResult{}, err
 		}
 	}
+	shell := kind == model.CheckpointKindShellPre || kind == model.CheckpointKindShellPost
+	// Every agent shell command snapshots all dirty paths twice. Content
+	// that an unconsumed checkpoint already stored needs no new write, and
+	// one check-ignore run covers all paths.
+	var stored map[string]bool
+	if shell {
+		defer repo.StartBatch()()
+		repo.PrefetchIgnored(paths)
+		stored = map[string]bool{}
+		for _, blob := range retainedBlobs(records, state, model.Checkpoint{}) {
+			stored[blob] = true
+		}
+	}
 	snapshots := make([]model.Snapshot, 0, len(paths))
 	seen := map[string]bool{}
 	var shellBytes int64
@@ -183,15 +196,14 @@ func Capture(repo *gitcmd.Repo, event preset.Event, now time.Time) (CaptureResul
 		seen[normalized] = true
 		var snapshot model.Snapshot
 		var snapshotBytes int64
-		if kind == model.CheckpointKindShellPre || kind == model.CheckpointKindShellPost {
+		if shell {
 			remaining := int64(maxShellSnapshotBytes) - shellBytes
-			snapshot, snapshotBytes, err = repo.SnapshotWorktreeWithLimit(normalized, remaining)
+			snapshot, snapshotBytes, err = repo.SnapshotWorktreeStored(normalized, remaining, stored)
 		} else {
 			snapshot, err = repo.SnapshotWorktree(normalized)
 		}
 		if err != nil {
-			if (kind == model.CheckpointKindShellPre || kind == model.CheckpointKindShellPost) &&
-				errors.Is(err, gitcmd.ErrSnapshotBudget) {
+			if shell && errors.Is(err, gitcmd.ErrSnapshotBudget) {
 				warnings = append(warnings, "stopped shell snapshot at the 16 MiB aggregate budget")
 				break
 			}
@@ -220,6 +232,16 @@ func Capture(repo *gitcmd.Repo, event preset.Event, now time.Time) (CaptureResul
 		return CaptureResult{}, nil
 	}
 	if len(snapshots) == 0 && kind == model.CheckpointKindEdit {
+		return CaptureResult{Warnings: warnings}, nil
+	}
+	// A shell command that changed nothing, like most read-only commands,
+	// leaves no evidence. Its shell_pre only repeats human worktree state
+	// that the next checkpoint or the commit fallback attributes the same
+	// way, so the pair goes away instead of filling the queue.
+	if len(snapshots) == 0 && kind == model.CheckpointKindShellPost {
+		if _, err := dataStore.DropCheckpointRecords(map[uint64]bool{before.Seq: true}); err != nil {
+			return CaptureResult{}, fmt.Errorf("drop unchanged shell_pre: %w", err)
+		}
 		return CaptureResult{Warnings: warnings}, nil
 	}
 	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].Path < snapshots[j].Path })
@@ -584,6 +606,22 @@ func Annotate(repo *gitcmd.Repo) (AnnotateResult, error) {
 		warnings = append(warnings, "merge commit uses first-parent attribution; unmatched content is untracked")
 	}
 
+	// A large merge touches hundreds of paths. Batched lookups keep the
+	// number of Git processes flat; each prefetch is only a cache, so a
+	// failed one leaves the paths to their own Git commands.
+	defer repo.StartBatch()()
+	treePaths := append([]string(nil), paths...)
+	for _, change := range changes {
+		if change.OldPath != "" {
+			treePaths = append(treePaths, change.OldPath)
+		}
+	}
+	if parent != "" {
+		_ = repo.PrefetchBlobIDs(parent, treePaths)
+	}
+	_ = repo.PrefetchBlobIDs(head, paths)
+	repo.PrefetchIgnored(paths)
+	finder := notes.NewFinder(repo)
 	for _, path := range paths {
 		change, changed := changedByPath[path]
 		sourcePath := path
@@ -594,7 +632,7 @@ func Annotate(repo *gitcmd.Repo) (AnnotateResult, error) {
 		if _, ok := state.Pending.Files[path]; ok {
 			initialPath = path
 		}
-		initial, initialWarnings, err := initialSnapshot(repo, state, parent, initialPath)
+		initial, initialWarnings, err := initialSnapshotWith(repo, finder, state, parent, initialPath)
 		warnings = append(warnings, initialWarnings...)
 		if err != nil {
 			if !errors.Is(err, errUnsupportedBase) {
@@ -729,11 +767,23 @@ func Annotate(repo *gitcmd.Repo) (AnnotateResult, error) {
 // flag exists for operators who want stranded evidence gone in the same
 // step instead of parking it.
 func AnnotateDroppingStranded(repo *gitcmd.Repo) (AnnotateResult, error) {
+	return annotateDropping(repo, false)
+}
+
+// AnnotateDroppingParked discards every parked checkpoint, also those whose
+// base a branch still reaches. After many branch switches a queue can hold
+// evidence the user will never return to, and this is the explicit way to
+// clear it without resetting the byline directory.
+func AnnotateDroppingParked(repo *gitcmd.Repo) (AnnotateResult, error) {
+	return annotateDropping(repo, true)
+}
+
+func annotateDropping(repo *gitcmd.Repo, all bool) (AnnotateResult, error) {
 	result, err := Annotate(repo)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
-	dropped, err := dropStrandedCheckpoints(repo)
+	dropped, err := dropParkedCheckpoints(repo, all)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
@@ -748,6 +798,9 @@ func AnnotateDroppingStranded(repo *gitcmd.Repo) (AnnotateResult, error) {
 		)
 	}
 	warning := fmt.Sprintf("dropped %d stranded checkpoints with bases no branch can reach", dropped)
+	if all {
+		warning = fmt.Sprintf("dropped %d parked checkpoints from other branch contexts", dropped)
+	}
 	result.Warnings = append([]string{warning}, withoutParkedWarnings(result.Warnings)...)
 	result.ParkedCheckpoints = 0
 	result.DroppedCheckpoints = dropped
@@ -764,7 +817,9 @@ func withoutParkedWarnings(warnings []string) []string {
 	return result
 }
 
-func dropStrandedCheckpoints(repo *gitcmd.Repo) (int, error) {
+// dropParkedCheckpoints drops unconsumed checkpoints outside the current
+// branch context. Without all, every one of them must be stranded.
+func dropParkedCheckpoints(repo *gitcmd.Repo, all bool) (int, error) {
 	dataStore := store.New(repo.GitDir)
 	held, err := lock.Acquire(dataStore.LockPath(), lockTimeout)
 	if err != nil {
@@ -803,6 +858,10 @@ func dropStrandedCheckpoints(repo *gitcmd.Repo) (int, error) {
 			recordMatchesContext(record, branchRef, head) {
 			continue
 		}
+		if all {
+			sequences[record.Seq] = true
+			continue
+		}
 		if record.BaseCommit == "" {
 			// Recorded before the first commit, so no branch can ever
 			// reach it once HEAD has a parent.
@@ -822,7 +881,7 @@ func dropStrandedCheckpoints(repo *gitcmd.Repo) (int, error) {
 	}
 	dropped, err := dataStore.DropCheckpointRecords(sequences)
 	if err != nil {
-		return 0, fmt.Errorf("drop stranded checkpoints: %w", err)
+		return 0, fmt.Errorf("drop parked checkpoints: %w", err)
 	}
 	return dropped, nil
 }
@@ -977,6 +1036,17 @@ func collectPaths(records []model.Checkpoint, state model.State, changes map[str
 }
 
 func initialSnapshot(repo *gitcmd.Repo, state model.State, parent, path string) (engine.Snapshot, []string, error) {
+	return initialSnapshotWith(repo, notes.NewFinder(repo), state, parent, path)
+}
+
+// initialSnapshotWith is initialSnapshot with a Finder shared across the
+// paths of one annotation.
+func initialSnapshotWith(
+	repo *gitcmd.Repo,
+	finder *notes.Finder,
+	state model.State,
+	parent, path string,
+) (engine.Snapshot, []string, error) {
 	if pending, ok := state.Pending.Files[path]; ok {
 		content, err := repo.ReadBlob(pending.Blob)
 		if err != nil {
@@ -1002,7 +1072,7 @@ func initialSnapshot(repo *gitcmd.Repo, state model.State, parent, path string) 
 		}
 		return engine.Snapshot{}, nil, err
 	}
-	note, found, warnings, err := notes.FindFile(repo, parent, path, blob)
+	note, found, warnings, err := finder.Find(parent, path, blob)
 	if err != nil {
 		return engine.Snapshot{}, warnings, err
 	}

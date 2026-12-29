@@ -469,6 +469,131 @@ func TestFindFile(t *testing.T) {
 	}
 }
 
+// finderHistory builds four commits. The first two carry notes for a and
+// b, the third carries an invalid note, and the fourth has none.
+func finderHistory(t *testing.T) (*gitcmd.Repo, string, map[string]string) {
+	t.Helper()
+	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesGit(t, root, "init", "-b", "main")
+	notesGit(t, root, "config", "user.name", "Test User")
+	notesGit(t, root, "config", "user.email", "test@example.invalid")
+	var commits []string
+	for index, name := range []string{"a", "b", "c", "d"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		notesGit(t, root, "add", name)
+		notesGit(t, root, "commit", "-m", fmt.Sprintf("commit %d", index))
+		commits = append(commits, strings.TrimSpace(notesGit(t, root, "rev-parse", "HEAD")))
+	}
+	repo, err := gitcmd.Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := commits[3]
+	blobs := map[string]string{}
+	for _, name := range []string{"a", "b"} {
+		blob, _, err := repo.BlobID(head, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs[name] = blob
+	}
+	for commit, files := range map[string][]string{commits[0]: {"a"}, commits[1]: {"a", "b"}} {
+		note := model.Note{Version: model.NoteVersion, Files: map[string]model.NoteFile{}}
+		for _, name := range files {
+			note.Files[name] = model.NoteFile{Blob: blobs[name], Ranges: []model.Range{{
+				Start: 1, End: 1,
+				Attribution: model.Attribution{Author: model.AuthorHuman},
+			}}}
+		}
+		data, err := Encode(note)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.WriteNote(commit, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.WriteNote(commits[2], []byte(`{"version":9}`)); err != nil {
+		t.Fatal(err)
+	}
+	return repo, head, blobs
+}
+
+func TestFinderWalksPastCommitsWithoutNotes(t *testing.T) {
+	t.Parallel()
+	repo, head, blobs := finderHistory(t)
+	finder := NewFinder(repo)
+	tests := []struct {
+		path  string
+		blob  string
+		found bool
+		warns int
+	}{
+		{path: "a", blob: blobs["a"], found: true, warns: 1},
+		{path: "b", blob: blobs["b"], found: true, warns: 1},
+		{path: "a", blob: blobs["b"], warns: 2},
+		{path: "d", blob: blobs["a"], warns: 1},
+	}
+	for _, test := range tests {
+		note, found, warnings, err := finder.Find(head, test.path, test.blob)
+		if err != nil || found != test.found || len(warnings) != test.warns {
+			t.Fatalf("Find(%s) = %t, %v, %v", test.path, found, warnings, err)
+		}
+		if test.found && len(note.Files) != 2 {
+			t.Fatalf("Find(%s) returned a note from the wrong commit: %+v", test.path, note)
+		}
+		want, wantFound, wantWarnings, wantErr := FindFile(repo, head, test.path, test.blob)
+		if found != wantFound || len(warnings) != len(wantWarnings) || (wantErr == nil) != (err == nil) ||
+			len(note.Files) != len(want.Files) {
+			t.Fatalf("Find(%s) differs from FindFile", test.path)
+		}
+	}
+}
+
+func TestFinderPastCacheBudgetReadsNotesAgain(t *testing.T) {
+	t.Parallel()
+	repo, head, blobs := finderHistory(t)
+	cached := NewFinder(repo)
+	uncached := NewFinder(repo)
+	uncached.cacheBudget = 0
+	for _, path := range []string{"a", "b", "a"} {
+		want, wantFound, wantWarnings, wantErr := cached.Find(head, path, blobs[path])
+		note, found, warnings, err := uncached.Find(head, path, blobs[path])
+		if err != nil || wantErr != nil || found != wantFound || !found ||
+			len(warnings) != len(wantWarnings) || len(note.Files) != len(want.Files) {
+			t.Fatalf("Find(%s) past the budget = %t, %v, %v, want %t, %v, %v",
+				path, found, warnings, err, wantFound, wantWarnings, wantErr)
+		}
+	}
+	if len(cached.decoded) == 0 || len(uncached.decoded) != 0 {
+		t.Fatalf("decoded notes kept = %d with budget, %d without", len(cached.decoded), len(uncached.decoded))
+	}
+}
+
+func TestFinderReportsUnreadableNote(t *testing.T) {
+	t.Parallel()
+	repo, head, blobs := finderHistory(t)
+	noted, err := repo.ListNotes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The note list still names the newest note, but its blob is gone.
+	invalid := noted[strings.TrimSpace(notesGit(t, repo.Root, "rev-parse", head+"~1"))]
+	object := filepath.Join(repo.GitDir, "objects", invalid[:2], invalid[2:])
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := NewFinder(repo).Find(head, "a", blobs["a"]); err == nil {
+		t.Fatal("Find accepted a note blob it could not read")
+	}
+}
+
 func notesGit(t *testing.T, root string, args ...string) string {
 	t.Helper()
 	command := exec.Command("git", args...)
